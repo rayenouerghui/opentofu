@@ -210,7 +210,20 @@ func SearchLocalDirectory(baseDir string) (map[addrs.Provider]PackageMetaList, e
 				return nil
 			}
 
+			// The version number is case-sensitive in its prerelease part
+			// (for example "1.0.0-RC1" is not the same version as
+			// "1.0.0-rc1"), so take it from the original filename rather
+			// than from the lowercased copy used for matching above.
+			// Lowercasing can in rare cases change the byte length of the
+			// string, in which case we cannot safely map offsets back and
+			// fall back to the normalized form.
 			versionStr := infoParts[0]
+			if len(filename) == len(normFilename) {
+				origInfoParts := strings.Split(filename[len(prefix):len(filename)-len(suffix)], "_")
+				if len(origInfoParts) == len(infoParts) {
+					versionStr = origInfoParts[0]
+				}
+			}
 			version, err := ParseVersion(versionStr)
 			if err != nil {
 				log.Printf("[WARN] ignoring local provider path %q with invalid version %q: %s", fullPath, versionStr, err)

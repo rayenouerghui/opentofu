@@ -6,7 +6,9 @@
 package getproviders
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -53,5 +55,42 @@ func TestSearchLocalDirectory(t *testing.T) {
 				t.Errorf("wrong result\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestSearchLocalDirectory_packedPrereleaseCase verifies that the case of a
+// prerelease version in a packed package filename is preserved, so that a
+// version constraint written with the same case as the registry reports
+// (for example "= 1.0.0-RC1") can be satisfied by a filesystem mirror.
+func TestSearchLocalDirectory_packedPrereleaseCase(t *testing.T) {
+	dir := t.TempDir()
+	providerDir := filepath.Join(dir, "example.com", "foo", "bar")
+	if err := os.MkdirAll(providerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const filename = "terraform-provider-bar_1.0.0-RC1_linux_amd64.zip"
+	if err := os.WriteFile(filepath.Join(providerDir, filename), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := SearchLocalDirectory(dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	provider := addrs.MustParseProviderSourceString("example.com/foo/bar")
+	want := map[addrs.Provider]PackageMetaList{
+		provider: {
+			{
+				Provider:       provider,
+				Version:        MustParseVersion("1.0.0-RC1"),
+				TargetPlatform: Platform{OS: "linux", Arch: "amd64"},
+				Filename:       strings.ToLower(filename),
+				Location:       PackageLocalArchive(filepath.Join(providerDir, filename)),
+			},
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("wrong result\n%s", diff)
 	}
 }
