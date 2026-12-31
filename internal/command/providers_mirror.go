@@ -7,12 +7,15 @@ package command
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/apparentlymart/go-versions/versions"
 	"github.com/hashicorp/go-getter"
@@ -223,6 +226,22 @@ func (c ProvidersMirrorCommand) Execute(args *arguments.ProvidersMirror, view vi
 			// does not follow the filesystem mirror file naming convention.)
 			targetPath := meta.PackedFilePath(outputDir)
 			stagingPath := filepath.Join(filepath.Dir(targetPath), "."+filepath.Base(targetPath))
+			// Semantic versions are case-sensitive but some filesystems are not,
+			// so we refuse to place a package alongside one whose name differs
+			// only in letter case, rather than silently replacing it.
+			collision, collisionErr := findCaseCollision(filepath.Dir(targetPath), filepath.Base(targetPath))
+			if collisionErr != nil {
+				diags = diags.Append(tfdiags.Sourceless(
+					tfdiags.Error,
+					"Cannot inspect mirror directory",
+					fmt.Sprintf("Failed to check the mirror directory for %s v%s on %s: %s.", provider.String(), selected.String(), platform.String(), collisionErr),
+				))
+				continue
+			}
+			if collision != "" {
+				diags = diags.Append(caseCollisionDiagnostic(filepath.Dir(targetPath), filepath.Base(targetPath), collision))
+				continue
+			}
 			err = httpGetter.GetFile(stagingPath, urlObj)
 			if err != nil {
 				diags = diags.Append(tfdiags.Sourceless(
@@ -365,7 +384,21 @@ func (c ProvidersMirrorCommand) Execute(args *arguments.ProvidersMirror, view vi
 				// our control.
 				panic(fmt.Sprintf("failed to encode version index: %s", err))
 			}
-			err = os.WriteFile(filepath.Join(indexDir, version.String()+".json"), versionIndexJSON, 0644)
+			versionIndexName := version.String() + ".json"
+			collision, collisionErr := findCaseCollision(indexDir, versionIndexName)
+			if collisionErr != nil {
+				diags = diags.Append(tfdiags.Sourceless(
+					tfdiags.Error,
+					"Failed to update indexes",
+					fmt.Sprintf("Failed to check the mirror directory before writing the JSON index for %s v%s: %s.", provider, version, collisionErr),
+				))
+				continue
+			}
+			if collision != "" {
+				diags = diags.Append(caseCollisionDiagnostic(indexDir, versionIndexName, collision))
+				continue
+			}
+			err = os.WriteFile(filepath.Join(indexDir, versionIndexName), versionIndexJSON, 0644)
 			if err != nil {
 				diags = diags.Append(tfdiags.Sourceless(
 					tfdiags.Error,
@@ -381,4 +414,44 @@ func (c ProvidersMirrorCommand) Execute(args *arguments.ProvidersMirror, view vi
 		return 1
 	}
 	return 0
+}
+
+// findCaseCollision looks in dir for an existing entry whose name is the same
+// as name except for letter case, and returns that entry's name. It returns an
+// empty string if there is no such entry, including when dir does not exist
+// yet. An entry named exactly name is not a collision.
+//
+// Version numbers are case-sensitive but not every filesystem is, so two
+// versions like "1.0.0-rc.1" and "1.0.0-RC.1" would silently overwrite each
+// other on a case-insensitive filesystem. This relies on the filesystem
+// preserving the case of the existing names, which is true of all the
+// case-insensitive filesystems that OpenTofu commonly runs on.
+func findCaseCollision(dir, name string) (string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	for _, entry := range entries {
+		existing := entry.Name()
+		if existing != name && strings.EqualFold(existing, name) {
+			return existing, nil
+		}
+	}
+	return "", nil
+}
+
+func caseCollisionDiagnostic(dir, name, existing string) tfdiags.Diagnostic {
+	return tfdiags.Sourceless(
+		tfdiags.Error,
+		"Provider version name collision",
+		fmt.Sprintf(
+			"The mirror directory %s already contains %q, which differs from %q only in letter case. "+
+				"Provider versions are case-sensitive, but the two names would clash on a case-insensitive filesystem. "+
+				"If %q was created by an earlier version of OpenTofu that lowercased version numbers, rename or remove it and try again.",
+			dir, existing, name, existing,
+		),
+	)
 }

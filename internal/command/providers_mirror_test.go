@@ -123,4 +123,80 @@ func TestProvidersMirror(t *testing.T) {
 			t.Errorf("expected at least one archive entry in generated version index, got none\ncontent: %s", data)
 		}
 	})
+
+	// A mirror created by an earlier version of OpenTofu has the version
+	// index named with a lowercased version, which would clash with the
+	// correctly-cased name on case-insensitive filesystems.
+	t.Run("version index case collision", func(t *testing.T) {
+		workDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(workDir, "main.tf"), []byte(""), 0644); err != nil {
+			t.Fatalf("failed to create empty main.tf: %s", err)
+		}
+
+		outputDir := t.TempDir()
+		archiveDir := filepath.Join(outputDir, "registry.opentofu.org", "hashicorp", "null")
+		if err := os.MkdirAll(archiveDir, 0755); err != nil {
+			t.Fatalf("failed to create archive directory: %s", err)
+		}
+		zipPath := filepath.Join(archiveDir, "terraform-provider-null_1.0.0-RC1_linux_amd64.zip")
+		if err := os.WriteFile(zipPath, []byte("PK\x05\x06"+strings.Repeat("\x00", 18)), 0644); err != nil {
+			t.Fatalf("failed to create dummy zip: %s", err)
+		}
+		staleIndexPath := filepath.Join(archiveDir, "1.0.0-rc1.json")
+		if err := os.WriteFile(staleIndexPath, []byte("{}"), 0644); err != nil {
+			t.Fatalf("failed to create stale version index: %s", err)
+		}
+
+		view, done := testView(t)
+		meta := Meta{
+			WorkingDir: workdir.NewDir(workDir),
+			View:       view,
+		}
+		code := RunCommander(t, ProvidersMirrorCommander(), meta, []string{outputDir})
+		output := done(t)
+		if code != 1 {
+			t.Fatalf("wrong exit code. expected 1, got %d\ngot output:\n%s", code, output.All())
+		}
+		if got := output.All(); !strings.Contains(got, "Provider version name collision") {
+			t.Errorf("missing collision error from output, got:\n%s", got)
+		}
+
+		// The existing file must be left alone.
+		got, err := os.ReadFile(staleIndexPath)
+		if err != nil {
+			t.Fatalf("failed to read stale version index: %s", err)
+		}
+		if string(got) != "{}" {
+			t.Errorf("existing version index was modified: %s", got)
+		}
+	})
+}
+
+func TestFindCaseCollision(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "1.0.0-RC1.json"), []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := map[string]struct {
+		dir  string
+		name string
+		want string
+	}{
+		"differs only by case": {dir, "1.0.0-rc1.json", "1.0.0-RC1.json"},
+		"exact match":          {dir, "1.0.0-RC1.json", ""},
+		"different name":       {dir, "1.0.0-RC2.json", ""},
+		"missing directory":    {filepath.Join(dir, "nonexistent"), "1.0.0-rc1.json", ""},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := findCaseCollision(test.dir, test.name)
+			if err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+			if got != test.want {
+				t.Errorf("wrong result\ngot:  %q\nwant: %q", got, test.want)
+			}
+		})
+	}
 }
